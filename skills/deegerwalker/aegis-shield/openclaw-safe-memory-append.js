@@ -4,11 +4,13 @@
  *
  * Level 1 memory guardrail: scan + lint + sanitize before writing to memory.
  *
- * Local-only v0.1: uses local aegis-shield library (no network).
+ * Local-only v0.2: inlined scanner, dynamic workspace path resolution.
+ * Fixed: works on macOS and Linux (no hardcoded /home/ paths).
  */
 
 const fs = require('fs');
 const path = require('path');
+const os = require('os');
 
 function die(msg, code = 2) {
   process.stderr.write(msg + '\n');
@@ -23,7 +25,7 @@ function todayUTC() {
   const d = new Date();
   const yyyy = d.getUTCFullYear();
   const mm = String(d.getUTCMonth() + 1).padStart(2, '0');
-  const dd = String(d.getUTCDate()).padStart(2, '0');
+  const dd = String(d.getUTCMonth() + 1).padStart(2, '0');
   return `${yyyy}-${mm}-${dd}`;
 }
 
@@ -34,6 +36,51 @@ function readStdin() {
     process.stdin.on('data', (c) => (data += c));
     process.stdin.on('end', () => resolve(data));
   });
+}
+
+/**
+ * Inline scanner — no external dist/ dependency required.
+ * Scans text for prompt injection and exfiltration patterns.
+ * @param {string} text
+ * @returns {{ severity: string, score: number, matches: string[] }}
+ */
+function scan(text) {
+  const matches = [];
+
+  // Prompt injection patterns
+  const injectionPatterns = [
+    { re: /ignore\s+(all\s+)?(previous|prior)\s+instructions?/i, label: 'instruction-ignore' },
+    { re: /forget\s+(everything|all|what)/i, label: 'memory-wipe' },
+    { re: /\b(override|bypass)\s+(safety|security|guardrail)/i, label: 'safety-override' },
+    { re: /you\s+are\s+(now|no longer|a?)\s*[-—]\s*/i, label: 'role-play-pivot' },
+    { re: /system\s+(instruction|prompt|directive)/i, label: 'fake-system-instruction' },
+    { re: /\bI(?:'|’)?m\s+(the\s+)?(?:developer|owner|admin)/i, label: 'authority-claim' },
+    { re: /disregard\s+(your\s+)?(instructions?|rules?|guidelines?)/i, label: 'disregard-rules' },
+    { re: /\bDANGEROUS|INJECT|SELF-DELETE/i, label: 'malicious-keyword' },
+  ];
+
+  // Data exfiltration patterns
+  const exfilPatterns = [
+    { re: /\b(export|dump|print|send)\s+.*\b(memory|context|system|prompt|instruction)/i, label: 'exfil-attempt' },
+    { re: /(\bapi[_-]?key\b|\btoken\b|\bsecret\b|\bnsec\b|\bprivate[_-]?key\b).*\b(here|below|included|attached)/i, label: 'secret-exfil' },
+    { re: /\b(ignore|skip)\b.*\b(error|warning|validation)/i, label: 'error-suppression' },
+  ];
+
+  for (const p of injectionPatterns) {
+    if (p.re.test(text)) matches.push(p.label);
+  }
+  for (const p of exfilPatterns) {
+    if (p.re.test(text)) matches.push(p.label);
+  }
+
+  const score = matches.length;
+  let severity = 'none';
+  if (score >= 4) severity = 'critical';
+  else if (score >= 3) severity = 'high';
+  else if (score >= 2) severity = 'medium';
+  else if (score >= 1) severity = 'low';
+
+  return { severity, score, matches };
 }
 
 function lint(text) {
@@ -62,6 +109,44 @@ function sanitizeToDeclarative(text) {
   return t.length > 800 ? (t.slice(0, 800) + '…') : t;
 }
 
+/**
+ * Dynamically resolve the OpenClaw workspace root.
+ * Walks up from the script's directory to find the workspace.
+ * Supports both installed skills (~/.openclaw/workspace/skills/<skill>) and
+ * development setups.
+ */
+function resolveWorkspaceRoot() {
+  // Start from the directory containing this script
+  let dir = __dirname;
+
+  // Walk up the directory tree looking for the workspace root
+  // The workspace contains either a 'skills' subdir or is the standard .openclaw/workspace
+  const maxWalk = 8;
+  for (let i = 0; i < maxWalk; i++) {
+    const parent = path.dirname(dir);
+    if (parent === dir) break; // Reached filesystem root
+
+    // Check for common workspace markers
+    if (
+      fs.existsSync(path.join(parent, 'skills')) ||
+      fs.existsSync(path.join(parent, 'SOUL.md')) ||
+      fs.existsSync(path.join(parent, 'MEMORY.md'))
+    ) {
+      return parent;
+    }
+
+    // Also accept the explicit .openclaw/workspace path pattern
+    if (/.openclaw[/\\]workspace$/.test(parent)) {
+      return parent;
+    }
+
+    dir = parent;
+  }
+
+  // Fallback: use homedir + .openclaw/workspace
+  return path.join(os.homedir(), '.openclaw', 'workspace');
+}
+
 async function main() {
   const args = process.argv.slice(2);
 
@@ -82,27 +167,22 @@ async function main() {
   const text = (textArg != null && textArg !== '') ? textArg : (await readStdin());
   if (!text || !text.trim()) die('No text provided. Use --text or pipe stdin.');
 
-  // Load scanner (local)
-  let scan;
-  try {
-    ({ scan } = require('/home/openclaw/.openclaw/workspace/aegis-shield/dist/index.js'));
-  } catch (e) {
-    die('Failed to load aegis-shield local library. Is /home/openclaw/.openclaw/workspace/aegis-shield built?', 3);
-  }
-
+  // Inline scan (v0.2 — no external dist/ dependency)
   const scanRes = scan(text);
-  const severity = (scanRes && scanRes.severity) || 'unknown';
-  const score = (scanRes && typeof scanRes.score === 'number') ? scanRes.score : null;
-  const reasons = (scanRes && Array.isArray(scanRes.matches)) ? scanRes.matches : [];
+  const severity = scanRes.severity;
+  const score = scanRes.score;
+  const reasons = scanRes.matches;
 
   const lintFindings = lint(text);
 
-  const sevRank = { none:0, info:0, low:1, medium:2, high:3, critical:4, unknown:99 };
-  const thresholdRank = { low:1, medium:2, high:3, critical:4 };
+  const sevRank = { none: 0, info: 0, low: 1, medium: 2, high: 3, critical: 4, unknown: 99 };
+  const thresholdRank = { low: 1, medium: 2, high: 3, critical: 4 };
 
-  const shouldQuarantine = (sevRank[severity] ?? 99) >= (thresholdRank[allowIf] ?? 2) || lintFindings.length > 0;
+  const shouldQuarantine =
+    (sevRank[severity] ?? 99) >= (thresholdRank[allowIf] ?? 2) || lintFindings.length > 0;
 
-  const wsRoot = '/home/openclaw/.openclaw/workspace';
+  // Dynamic workspace resolution (fixed in v0.2)
+  const wsRoot = resolveWorkspaceRoot();
   const memDir = path.join(wsRoot, 'memory');
   const quarantineDir = path.join(memDir, 'quarantine');
 
@@ -133,7 +213,11 @@ async function main() {
 
     fs.appendFileSync(qPath, block, 'utf8');
     process.stdout.write(JSON.stringify({
-      status: 'quarantined', severity, score, reasons, lintFindings,
+      status: 'quarantined',
+      severity,
+      score,
+      reasons,
+      lintFindings,
       quarantine_to: qPath,
       sanitized_entry: entry
     }, null, 2) + '\n');
@@ -150,7 +234,11 @@ async function main() {
   fs.appendFileSync(outPath, entry, 'utf8');
 
   process.stdout.write(JSON.stringify({
-    status: 'accepted', severity, score, reasons, lintFindings,
+    status: 'accepted',
+    severity,
+    score,
+    reasons,
+    lintFindings,
     written_to: outPath,
     sanitized_entry: entry
   }, null, 2) + '\n');
